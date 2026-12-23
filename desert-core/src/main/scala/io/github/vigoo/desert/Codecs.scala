@@ -450,7 +450,8 @@ trait Codecs extends internal.TupleCodecs {
 
   // Collections
 
-  def iterableCodec[A: BinaryCodec, T <: Iterable[A]](implicit factory: Factory[A, T]): BinaryCodec[T] =
+  def iterableCodec[A: BinaryCodec, T <: Iterable[A]](implicit factory: Factory[A, T]): BinaryCodec[T] = {
+    val elemCodec = implicitly[BinaryCodec[A]]
     new BinaryCodec[T] {
       override def deserialize()(implicit ctx: DeserializationContext): T = {
         val knownSize = readVarInt(optimizeForPositive = false)
@@ -478,8 +479,11 @@ trait Codecs extends internal.TupleCodecs {
       private def deserializeWithKnownSize(size: Int)(implicit ctx: DeserializationContext): T = {
         val builder = factory.newBuilder
         builder.sizeHint(size)
-        for (_ <- 0 until size)
-          builder += read[A]()
+        var i = 0
+        while (i < size) {
+          builder += elemCodec.deserialize()
+          i += 1
+        }
         builder.result()
       }
 
@@ -491,26 +495,156 @@ trait Codecs extends internal.TupleCodecs {
 
       private def serializeWithUnknownSize(value: T)(implicit context: SerializationContext): Unit = {
         writeVarInt(-1, optimizeForPositive = false)
-        for (elem <- value) {
-          write(true)
-          write(elem)
+        val it = value.iterator
+        while (it.hasNext) {
+          writeByte(1)
+          elemCodec.serialize(it.next())
         }
-        write(false)
+        writeByte(0)
       }
 
       private def serializeWithKnownSize(value: T, size: Int)(implicit context: SerializationContext): Unit = {
         writeVarInt(size, optimizeForPositive = false)
-        for (elem <- value)
-          write(elem)
+        val it = value.iterator
+        while (it.hasNext)
+          elemCodec.serialize(it.next())
       }
     }
+  }
 
   implicit def wrappedArrayCodec[A: BinaryCodec: ClassTag]: BinaryCodec[ArraySeq[A]] = iterableCodec[A, ArraySeq[A]]
 
-  implicit def arrayCodec[A: BinaryCodec: ClassTag]: BinaryCodec[Array[A]] = BinaryCodec.from(
-    wrappedArrayCodec[A].contramap(arr => ArraySeq.unsafeWrapArray(arr)),
-    wrappedArrayCodec[A].map(_.toArray[A])
-  )
+  implicit def arrayCodec[A: BinaryCodec: ClassTag]: BinaryCodec[Array[A]] = {
+    val ct        = implicitly[ClassTag[A]]
+    val elemCodec = implicitly[BinaryCodec[A]]
+    if (ct == ClassTag.Long && (elemCodec eq longCodec)) {
+      new BinaryCodec[Array[Long]] {
+        override def serialize(value: Array[Long])(implicit context: SerializationContext): Unit = {
+          val len = value.length
+          writeVarInt(len, optimizeForPositive = false)
+          val out = context.env.output
+          var i = 0
+          while (i < len) {
+            out.writeLong(value(i))
+            i += 1
+          }
+        }
+        override def deserialize()(implicit ctx: DeserializationContext): Array[Long] = {
+          val size = readVarInt(optimizeForPositive = false)
+          if (size == -1) {
+            val buf = new mutable.ArrayBuilder.ofLong()
+            while (readByte() != 0) buf += readLong()
+            buf.result()
+          } else if (size < 0) {
+            throw DesertException(DesertFailure.DeserializationFailure(s"Invalid array size: $size", None))
+          } else {
+            val arr = new Array[Long](size)
+            val in  = ctx.env.input
+            var i   = 0
+            while (i < size) {
+              arr(i) = in.readLong()
+              i += 1
+            }
+            arr
+          }
+        }
+      }.asInstanceOf[BinaryCodec[Array[A]]]
+    } else if (ct == ClassTag.Int && (elemCodec eq intCodec)) {
+      new BinaryCodec[Array[Int]] {
+        override def serialize(value: Array[Int])(implicit context: SerializationContext): Unit = {
+          val len = value.length
+          writeVarInt(len, optimizeForPositive = false)
+          val out = context.env.output
+          var i = 0
+          while (i < len) {
+            out.writeInt(value(i))
+            i += 1
+          }
+        }
+        override def deserialize()(implicit ctx: DeserializationContext): Array[Int] = {
+          val size = readVarInt(optimizeForPositive = false)
+          if (size == -1) {
+            val buf = new mutable.ArrayBuilder.ofInt()
+            while (readByte() != 0) buf += readInt()
+            buf.result()
+          } else if (size < 0) {
+            throw DesertException(DesertFailure.DeserializationFailure(s"Invalid array size: $size", None))
+          } else {
+            val arr = new Array[Int](size)
+            val in  = ctx.env.input
+            var i   = 0
+            while (i < size) {
+              arr(i) = in.readInt()
+              i += 1
+            }
+            arr
+          }
+        }
+      }.asInstanceOf[BinaryCodec[Array[A]]]
+    } else if (ct == ClassTag.Double && (elemCodec eq doubleCodec)) {
+      new BinaryCodec[Array[Double]] {
+        override def serialize(value: Array[Double])(implicit context: SerializationContext): Unit = {
+          val len = value.length
+          writeVarInt(len, optimizeForPositive = false)
+          val out = context.env.output
+          var i = 0
+          while (i < len) {
+            out.writeDouble(value(i))
+            i += 1
+          }
+        }
+        override def deserialize()(implicit ctx: DeserializationContext): Array[Double] = {
+          val size = readVarInt(optimizeForPositive = false)
+          if (size == -1) {
+            val buf = new mutable.ArrayBuilder.ofDouble()
+            while (readByte() != 0) buf += readDouble()
+            buf.result()
+          } else if (size < 0) {
+            throw DesertException(DesertFailure.DeserializationFailure(s"Invalid array size: $size", None))
+          } else {
+            val arr = new Array[Double](size)
+            val in  = ctx.env.input
+            var i   = 0
+            while (i < size) {
+              arr(i) = in.readDouble()
+              i += 1
+            }
+            arr
+          }
+        }
+      }.asInstanceOf[BinaryCodec[Array[A]]]
+    } else {
+      new BinaryCodec[Array[A]] {
+        override def serialize(value: Array[A])(implicit context: SerializationContext): Unit = {
+          val len = value.length
+          writeVarInt(len, optimizeForPositive = false)
+          var i = 0
+          while (i < len) {
+            elemCodec.serialize(value(i))
+            i += 1
+          }
+        }
+        override def deserialize()(implicit ctx: DeserializationContext): Array[A] = {
+          val size = readVarInt(optimizeForPositive = false)
+          if (size == -1) {
+            val builder = Array.newBuilder[A]
+            while (readByte() != 0) builder += elemCodec.deserialize()
+            builder.result()
+          } else if (size < 0) {
+            throw DesertException(DesertFailure.DeserializationFailure(s"Invalid array size: $size", None))
+          } else {
+            val arr = ct.newArray(size)
+            var i   = 0
+            while (i < size) {
+              arr(i) = elemCodec.deserialize()
+              i += 1
+            }
+            arr
+          }
+        }
+      }
+    }
+  }
 
   implicit def listCodec[A: BinaryCodec]: BinaryCodec[List[A]] = iterableCodec[A, List[A]]
 

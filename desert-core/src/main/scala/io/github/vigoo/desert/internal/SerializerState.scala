@@ -5,17 +5,24 @@ import io.github.vigoo.desert.internal.SerializerState._
 import scala.collection.mutable
 
 final class SerializerState private (
-    stringsById: mutable.Map[StringId, String],
-    idsByString: mutable.Map[String, StringId],
-    refsById: mutable.Map[RefId, AnyRef],
-    idsByRef: mutable.Map[AnyRef, RefId],
+    private var stringsById: mutable.Map[StringId, String],
+    private var idsByString: mutable.Map[String, StringId],
+    private var refsById: mutable.Map[RefId, AnyRef],
+    private var idsByRef: mutable.Map[AnyRef, RefId],
     private var lastStringId: StringId,
     private var lastRefId: RefId
 ) {
-  def getStringById(id: StringId): Option[String] = stringsById.get(id)
-  def getRefById(id: RefId): Option[AnyRef]       = refsById.get(id)
+  def getStringById(id: StringId): Option[String] =
+    if (stringsById == null) None else stringsById.get(id)
 
-  def storeString(value: String): StoreStringResult =
+  def getRefById(id: RefId): Option[AnyRef] =
+    if (refsById == null) None else refsById.get(id)
+
+  def storeString(value: String): StoreStringResult = {
+    if (idsByString == null) {
+      stringsById = mutable.Map.empty
+      idsByString = mutable.Map.empty
+    }
     idsByString.get(value) match {
       case Some(id) => StringAlreadyStored(id)
       case None     =>
@@ -25,8 +32,13 @@ final class SerializerState private (
         idsByString += (value -> id)
         StringIsNew(id)
     }
+  }
 
-  def storeRef(value: AnyRef): StoreRefResult =
+  def storeRef(value: AnyRef): StoreRefResult = {
+    if (idsByRef == null) {
+      refsById = mutable.Map.empty
+      idsByRef = mutable.Map.empty
+    }
     idsByRef.get(value) match {
       case Some(id) => RefAlreadyStored(id)
       case None     =>
@@ -36,26 +48,43 @@ final class SerializerState private (
         idsByRef += (value -> id)
         RefIsNew(id)
     }
+  }
 
   def toPure: PureSerializerState =
     PureSerializerState(
-      stringsById = stringsById.toMap,
-      idsByString = idsByString.toMap,
-      refsById = refsById.toMap,
-      idsByRef = idsByRef.toMap,
+      stringsById = if (stringsById == null) Map.empty else stringsById.toMap,
+      idsByString = if (idsByString == null) Map.empty else idsByString.toMap,
+      refsById = if (refsById == null) Map.empty else refsById.toMap,
+      idsByRef = if (idsByRef == null) Map.empty else idsByRef.toMap,
       lastStringId = lastStringId,
       lastRefId = lastRefId
     )
 
   def resetTo(pure: PureSerializerState): Unit = {
-    stringsById.clear()
-    stringsById.addAll(pure.stringsById)
-    idsByString.clear()
-    idsByString.addAll(pure.idsByString)
-    refsById.clear()
-    refsById.addAll(pure.refsById)
-    idsByRef.clear()
-    idsByRef.addAll(pure.idsByRef)
+    if (pure.stringsById.isEmpty) {
+      if (stringsById != null) stringsById.clear()
+    } else {
+      if (stringsById == null) stringsById = mutable.Map.empty else stringsById.clear()
+      stringsById.addAll(pure.stringsById)
+    }
+    if (pure.idsByString.isEmpty) {
+      if (idsByString != null) idsByString.clear()
+    } else {
+      if (idsByString == null) idsByString = mutable.Map.empty else idsByString.clear()
+      idsByString.addAll(pure.idsByString)
+    }
+    if (pure.refsById.isEmpty) {
+      if (refsById != null) refsById.clear()
+    } else {
+      if (refsById == null) refsById = mutable.Map.empty else refsById.clear()
+      refsById.addAll(pure.refsById)
+    }
+    if (pure.idsByRef.isEmpty) {
+      if (idsByRef != null) idsByRef.clear()
+    } else {
+      if (idsByRef == null) idsByRef = mutable.Map.empty else idsByRef.clear()
+      idsByRef.addAll(pure.idsByRef)
+    }
     lastStringId = pure.lastStringId
     lastRefId = pure.lastRefId
   }
@@ -70,10 +99,10 @@ object SerializerState {
   }
 
   def create: SerializerState = new SerializerState(
-    stringsById = mutable.Map.empty,
-    idsByString = mutable.Map.empty,
-    refsById = mutable.Map.empty,
-    idsByRef = mutable.Map.empty,
+    stringsById = null,
+    idsByString = null,
+    refsById = null,
+    idsByRef = null,
     lastStringId = StringId(0),
     lastRefId = RefId(0)
   )

@@ -4,7 +4,6 @@ import io.github.vigoo.desert.{custom, _}
 import io.github.vigoo.desert.Evolution._
 import io.github.vigoo.desert.custom._
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import scala.annotation.nowarn
 import scala.collection.mutable
 
@@ -47,8 +46,47 @@ class AdtCodec[T, BuilderState](
   private val constructorNameToId = constructors.zipWithIndex.toMap
   private val constructorIdToName = constructors.zipWithIndex.map { case (name, id) => (id, name) }.toMap
 
+  private val deserCommandsArray: Array[DeserializationCommand[BuilderState]] = deserializationCommands.toArray
+  private val isCoproduct: Boolean =
+    deserCommandsArray.nonEmpty && deserCommandsArray.forall(_.isInstanceOf[DeserializationCommand.ReadConstructor[_, _]])
+  private val constructorCommands: Array[DeserializationCommand.ReadConstructor[Any, BuilderState]] =
+    if (isCoproduct) {
+      val arr = new Array[DeserializationCommand.ReadConstructor[Any, BuilderState]](constructors.length)
+      var i = 0
+      while (i < deserCommandsArray.length) {
+        val rc = deserCommandsArray(i).asInstanceOf[DeserializationCommand.ReadConstructor[Any, BuilderState]]
+        constructorNameToId.get(rc.expectedConstructorName).foreach { id =>
+          arr(id) = rc
+        }
+        i += 1
+      }
+      arr
+    } else {
+      null
+    }
+
   override def serialize(value: T)(implicit ctx: SerializationContext): Unit = {
     writeByte(version)
+    if (version == 0) {
+      var cmds = getSerializationCommands(value)
+      while (cmds.nonEmpty) {
+        cmds.head match {
+          case SerializationCommand.WriteField(_, fieldValue, codec) =>
+            codec().serialize(fieldValue)
+          case SerializationCommand.WriteConstructor(constructorName, ctorValue, codec) =>
+            val id = constructorNameToId.getOrElse(
+              constructorName,
+              throw DesertException(DesertFailure.InvalidConstructorName(constructorName, typeName))
+            )
+            writeVarInt(id, optimizeForPositive = true)
+            codec().serialize(ctorValue)
+          case SerializationCommand.Fail(failure) =>
+            throw DesertException(failure)
+        }
+        cmds = cmds.tail
+      }
+      return
+    }
     val primaryOutput                                    = ctx.env.output
     val chunkedOutput                                    = createChunkedOutput(primaryOutput)
     val typeRegistry                                     = ctx.env.typeRegistry
@@ -72,7 +110,53 @@ class AdtCodec[T, BuilderState](
   }
 
   override def deserialize()(implicit ctx: DeserializationContext): T = {
-    val storedVersion                                      = readByte()
+    val storedVersion = readByte()
+    if (version == 0 && storedVersion == 0) {
+      val finalBuilderState =
+        if (isCoproduct) {
+          val constructorId = readVarInt(optimizeForPositive = true)
+          if (constructorId < 0 || constructorId >= constructorCommands.length) {
+            throw DesertException(DesertFailure.InvalidConstructorId(constructorId, typeName))
+          }
+          val cmd = constructorCommands(constructorId)
+          if (cmd == null) {
+            throw DesertException(DesertFailure.InvalidConstructorId(constructorId, typeName))
+          }
+          cmd.store(cmd.codec().deserialize(), initialBuilderState())
+        } else {
+          var state = initialBuilderState()
+          var i     = 0
+          val n     = deserCommandsArray.length
+          while (i < n) {
+            deserCommandsArray(i) match {
+              case DeserializationCommand.Read(_, codec, store) =>
+                state = store(codec().deserialize(), state)
+              case DeserializationCommand.ReadOptional(_, _, optCodec, store) =>
+                state = store(optCodec().deserialize(), state)
+              case readTransient: DeserializationCommand.ReadTransient[Any @unchecked, BuilderState @unchecked] =>
+                val value = transientFields.get(readTransient.fieldName) match {
+                  case Some(v) => v
+                  case None    =>
+                    throw DesertException(
+                      DesertFailure.DeserializationFailure(
+                        s"Illegal state while processing transient field ${readTransient.fieldName}",
+                        None
+                      )
+                    )
+                }
+                state = readTransient.store(value, state)
+              case _ => ()
+            }
+            i += 1
+          }
+          state
+        }
+
+      return materialize(finalBuilderState) match {
+        case Left(failure) => throw DesertException(failure)
+        case Right(value)  => value
+      }
+    }
     val primaryInput                                       = ctx.env.input
     val chunkedInput                                       = createChunkedInput(primaryInput, storedVersion)
     val typeRegistry                                       = ctx.env.typeRegistry
@@ -110,8 +194,8 @@ class AdtCodec[T, BuilderState](
       }
     } else {
       new ChunkedOutput {
-        private val streams: Array[ByteArrayOutputStream]  = (0 to version).map(_ => new ByteArrayOutputStream()).toArray
-        private val outputs: Array[JavaStreamBinaryOutput] = streams.map(new JavaStreamBinaryOutput(_))
+        private val outputs: Array[ByteArrayBinaryOutput] =
+          Array.fill(version + 1)(new ByteArrayBinaryOutput(128))
 
         override def outputFor(version: Byte): BinaryOutput = outputs(version)
 
@@ -122,17 +206,9 @@ class AdtCodec[T, BuilderState](
             val serializedEvolutionStep: SerializedEvolutionStep =
               evolutionSteps(v) match {
                 case InitialVersion          =>
-                  val size = {
-                    streams(v).flush()
-                    streams(v).size()
-                  }
-                  SerializedEvolutionStep.FieldAddedToNewChunk(size)
+                  SerializedEvolutionStep.FieldAddedToNewChunk(outputs(v).size)
                 case FieldAdded(_, _)        =>
-                  val size = {
-                    streams(v).flush()
-                    streams(v).size()
-                  }
-                  SerializedEvolutionStep.FieldAddedToNewChunk(size)
+                  SerializedEvolutionStep.FieldAddedToNewChunk(outputs(v).size)
                 case FieldMadeOptional(name) =>
                   fieldIndices.get(name) match {
                     case Some(fieldPosition) =>
@@ -152,11 +228,14 @@ class AdtCodec[T, BuilderState](
             write(serializedEvolutionStep)
           }
 
-        override def writeOrderedChunks()(implicit ctx: SerializationContext): Unit =
-          for (stream <- streams) {
-            stream.flush()
-            writeBytes(stream.toByteArray)
+        override def writeOrderedChunks()(implicit ctx: SerializationContext): Unit = {
+          val target = ctx.env.output
+          var i = 0
+          while (i < outputs.length) {
+            outputs(i).writeTo(target)
+            i += 1
           }
+        }
       }
     }
 
@@ -189,8 +268,7 @@ class AdtCodec[T, BuilderState](
             chunks(v) = Array.empty[Byte]
         }
       new ChunkedInput {
-        private val streams = chunks.map(new ByteArrayInputStream(_))
-        private val inputs  = streams.map(new JavaStreamBinaryInput(_))
+        private val inputs: Array[BinaryInput] = chunks.map(new ByteArrayBinaryInput(_))
 
         override val storedVersion: Byte = storedVer
 
@@ -252,7 +330,9 @@ class AdtCodec[T, BuilderState](
           Some(headCodec.deserialize())
         } else {
           // Expect Option[H] in the input stream
-          optHeadCodec.deserialize()
+          val r= optHeadCodec.deserialize()
+//          println(s" => $r")
+          r
         }
       }
     }
@@ -288,7 +368,9 @@ class AdtCodec[T, BuilderState](
             throw DesertException(DesertFailure.NonOptionalFieldSerializedAsNone(fieldName))
         } else {
           // Default case, reading the field from the given chunk
-          headCodec.deserialize()
+          val r = headCodec.deserialize()
+//          println(s" => $r")
+          r
         }
       }
     }
@@ -314,7 +396,8 @@ class AdtCodec[T, BuilderState](
   @nowarn("msg=.*eliminated by erasure") private def deserialize(
       builderState: BuilderState,
       command: DeserializationCommand[BuilderState]
-  )(implicit ctx: ChunkedDeserializationContext): BuilderState =
+  )(implicit ctx: ChunkedDeserializationContext): BuilderState = {
+//    println(s"Deserializing $command")
     command match {
       case DeserializationCommand.Read(fieldName, codec, store) =>
         store(readFieldIfExists(fieldName, codec()), builderState)
@@ -346,6 +429,7 @@ class AdtCodec[T, BuilderState](
           builderState
         }
     }
+  }
 }
 
 object AdtCodec {

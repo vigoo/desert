@@ -1,7 +1,9 @@
 package io.github.vigoo.desert
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream, OutputStream}
+import java.io.{InputStream, OutputStream}
 import io.github.vigoo.desert.internal.{
+  ByteArrayBinaryInput,
+  ByteArrayBinaryOutput,
   DeserializationEnv,
   JavaStreamBinaryInput,
   JavaStreamBinaryOutput,
@@ -107,35 +109,31 @@ trait BinarySerialization {
       value: T,
       typeRegistry: TypeRegistry = TypeRegistry.empty
   ): Either[DesertFailure, Array[Byte]] = {
-    val stream = new ByteArrayOutputStream(4096)
-    serializeToStream(value, stream, typeRegistry).map { _ =>
-      stream.toByteArray
-    }
+    val output = new ByteArrayBinaryOutput()
+    serialize(value, output, typeRegistry).map(_ => output.toByteArray)
   }
 
   def serializeUnknownToArray(
       value: Any,
       typeRegistry: TypeRegistry = TypeRegistry.empty
   ): Either[DesertFailure, Array[Byte]] = {
-    val stream = new ByteArrayOutputStream(4096)
-    serializeUnknownToStream(value, stream, typeRegistry).map { _ =>
-      stream.toByteArray
-    }
+    val output = new ByteArrayBinaryOutput()
+    serializeUnknown(value, output, typeRegistry).map(_ => output.toByteArray)
   }
 
   def deserializeFromArray[T: BinaryDeserializer](
       input: Array[Byte],
       typeRegistry: TypeRegistry = TypeRegistry.empty
   ): Either[DesertFailure, T] = {
-    val stream = new ByteArrayInputStream(input)
-    deserializeFromStream(stream, typeRegistry)
+    val in = new ByteArrayBinaryInput(input)
+    deserialize[T](in, typeRegistry)
   }
 
   def deserializeUnknownFromArray(
       input: Array[Byte],
       typeRegistry: TypeRegistry = TypeRegistry.empty
   ): Either[DesertFailure, Any] = {
-    val stream = new ByteArrayInputStream(input)
-    deserializeUnknownFromStream(stream, typeRegistry)
+    val in = new ByteArrayBinaryInput(input)
+    deserializeUnknown(in, typeRegistry)
   }
 }
